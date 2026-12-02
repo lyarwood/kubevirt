@@ -471,6 +471,9 @@ func (t *TemplateService) renderLaunchManifest(vmi *v1.VirtualMachineInstance, i
 			"--disk-memory-limit", strconv.Itoa(int(t.clusterConfig.GetDiskVerification().MemoryLimit.Value())),
 			"--hypervisor", t.clusterConfig.GetHypervisor().Name,
 		}
+		if _, required := vmi.Annotations[v1.GraceAdditionalDeviceAliasesAnnotation]; required {
+			command = append(command, "--grace-pci-configuration-v1")
+		}
 		if nonRoot {
 			command = append(command, "--run-as-nonroot")
 		}

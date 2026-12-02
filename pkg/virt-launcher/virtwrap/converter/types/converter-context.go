@@ -69,6 +69,8 @@ type ConverterContext struct {
 	PCINUMAAwareTopologyEnabled     bool
 	GraceIOVirtualizationEnabled    bool
 	GraceHostDeviceAliases          []string
+	GraceAdditionalPCIDeviceIDs     []string
+	GracePCIConfigurationVersion    uint32
 	DomainAttachmentByInterfaceName map[string]string
 	HypervisorName                  string
 	IOMMUFDEnabled                  bool

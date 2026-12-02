@@ -877,8 +877,16 @@ func (ReloadableComponentConfiguration) SwaggerDoc() map[string]string {
 	}
 }
 
+func (GraceIOVirtualizationConfiguration) SwaggerDoc() map[string]string {
+	return map[string]string{
+		"":                       "GraceIOVirtualizationConfiguration extends Grace device recognition without\nbypassing permitted-host-device allocation or runtime platform verification.",
+		"additionalPCIDeviceIDs": "AdditionalPCIDeviceIDs is an additive list of exact hexadecimal vendor:device\npairs for devices verified by the administrator to satisfy the Grace guest\ncontract. Matching is case-insensitive. Wildcards and duplicates, including\nbuilt-in Grace IDs, are not allowed. Empty preserves built-in recognition.",
+	}
+}
+
 func (KubeVirtConfiguration) SwaggerDoc() map[string]string {
 	return map[string]string{
+		"graceIOVirtualization":              "GraceIOVirtualization configures additional Grace-compatible PCI identities.\nIt does not enable the GraceIOVirtualization feature gate.",
 		"":                                   "KubeVirtConfiguration holds all kubevirt configurations",
 		"emulatedMachines":                   "Deprecated. Use architectureConfiguration instead.",
 		"imagePullPolicy":                    "The ImagePullPolicy to use for user workload pods and their containers\n(launcher pods, exporter pods, etc.).\nFor KubeVirt infrastructure images, use spec.imagePullPolicy instead.",

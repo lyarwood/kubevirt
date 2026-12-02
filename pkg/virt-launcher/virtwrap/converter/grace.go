@@ -26,12 +26,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	v1 "kubevirt.io/api/core/v1"
 	"kubevirt.io/kubevirt/pkg/util/hardware"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
+	convertertypes "kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/converter/types"
 )
 
 const (
@@ -64,11 +67,12 @@ const (
 )
 
 type verifiedGraceHostDevice struct {
-	Alias         string
-	SourceAddress string
-	HostDevice    *api.HostDevice
-	VendorID      string
-	DeviceID      string
+	additionalPCIIdentity bool
+	Alias                 string
+	SourceAddress         string
+	HostDevice            *api.HostDevice
+	VendorID              string
+	DeviceID              string
 }
 
 type graceHostDeviceConversion struct {
@@ -111,7 +115,59 @@ var graceRuntimeInfo graceRuntimeInfoProvider = sysfsGraceRuntimeInfoProvider{
 	iommuClassPath: sysfsIOMMUClassPath,
 }
 
-func configureGraceIOVirtualization(domainSpec *api.DomainSpec, expectedAliases []string, iommufdAvailable bool) error {
+func graceIOVirtualizationRequested(c *convertertypes.ConverterContext) bool {
+	return c != nil && len(c.GraceHostDeviceAliases) > 0
+}
+
+// ValidateGraceIOVirtualizationConversion verifies that a completed converter
+// context can support Grace IO virtualization.
+func ValidateGraceIOVirtualizationConversion(vmi *v1.VirtualMachineInstance, c *convertertypes.ConverterContext) error {
+	expected, err := hardware.GraceAdditionalDeviceRequests(vmi)
+	if err != nil {
+		return err
+	}
+	if len(expected) > 0 {
+		if c == nil || c.GracePCIConfigurationVersion != 1 {
+			return fmt.Errorf("configurable Grace PCI IDs require a compatible virt-handler configuration snapshot")
+		}
+		ids, err := hardware.GracePCIDeviceIDsForRuntime(c.GraceAdditionalPCIDeviceIDs)
+		if err != nil {
+			return err
+		}
+		for alias, id := range expected {
+			if !ids.MatchesSelector(id) || !slices.Contains(c.GraceHostDeviceAliases, alias) {
+				return fmt.Errorf("Grace device %q (%s) is no longer configured or permitted; recreate the VMI after correcting cluster configuration", alias, id)
+			}
+		}
+	}
+	if !graceIOVirtualizationRequested(c) {
+		return nil
+	}
+	if !c.GraceIOVirtualizationEnabled {
+		return fmt.Errorf("GraceIOVirtualization conversion requested without the GraceIOVirtualization feature gate")
+	}
+	if !c.PCINUMAAwareTopologyEnabled {
+		return fmt.Errorf("GraceIOVirtualization requires PCINUMAAwareTopology for PCI placement")
+	}
+	if !c.IOMMUFDEnabled {
+		return fmt.Errorf("GraceIOVirtualization requires an IOMMUFD file descriptor in virt-launcher")
+	}
+	if vmi.Spec.Domain.CPU == nil || !vmi.IsCPUDedicated() {
+		return fmt.Errorf("GraceIOVirtualization requires dedicated CPU placement")
+	}
+	if !c.Architecture.SupportPCIePlacement() {
+		return fmt.Errorf("GraceIOVirtualization requires PCIe placement support on architecture %s", c.Architecture.GetArchitecture())
+	}
+	if vmi.Annotations[v1.DisablePCIHole64] == "true" {
+		return fmt.Errorf("GraceIOVirtualization requires the 64-bit PCI hole")
+	}
+	if vmi.Annotations[v1.PlacePCIDevicesOnRootComplex] == "true" {
+		return fmt.Errorf("GraceIOVirtualization cannot be combined with PCI root-complex placement")
+	}
+	return nil
+}
+
+func configureGraceIOVirtualization(domainSpec *api.DomainSpec, expectedAliases []string, iommufdAvailable bool, additionalIDs ...string) error {
 	if len(expectedAliases) == 0 {
 		return nil
 	}
@@ -127,7 +183,7 @@ func configureGraceIOVirtualization(domainSpec *api.DomainSpec, expectedAliases 
 		return fmt.Errorf("GraceIOVirtualization requires SMMUv3 on the host")
 	}
 
-	verifiedDevices, err := verifyGraceHostDevices(domainSpec, expectedAliases)
+	verifiedDevices, err := verifyGraceHostDevices(domainSpec, expectedAliases, additionalIDs...)
 	if err != nil {
 		return err
 	}
@@ -151,7 +207,11 @@ func configureGraceIOVirtualization(domainSpec *api.DomainSpec, expectedAliases 
 	return applyGraceNUMADistances(domainSpec, guestToHostNUMA)
 }
 
-func verifyGraceHostDevices(domainSpec *api.DomainSpec, expectedAliases []string) ([]verifiedGraceHostDevice, error) {
+func verifyGraceHostDevices(domainSpec *api.DomainSpec, expectedAliases []string, additionalIDs ...string) ([]verifiedGraceHostDevice, error) {
+	ids, err := hardware.GracePCIDeviceIDsForRuntime(additionalIDs)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Grace PCI configuration: %w", err)
+	}
 	if len(expectedAliases) == 0 {
 		return nil, nil
 	}
@@ -180,7 +240,7 @@ func verifyGraceHostDevices(domainSpec *api.DomainSpec, expectedAliases []string
 		}
 		expected[alias] = true
 
-		verifiedDevice, err := verifyGraceHostDevice(hostDevice, alias)
+		verifiedDevice, err := verifyGraceHostDevice(hostDevice, alias, ids)
 		if err != nil {
 			return nil, err
 		}
@@ -204,7 +264,7 @@ func verifyGraceHostDevices(domainSpec *api.DomainSpec, expectedAliases []string
 	return verifiedDevices, nil
 }
 
-func verifyGraceHostDevice(hostDevice *api.HostDevice, alias string) (verifiedGraceHostDevice, error) {
+func verifyGraceHostDevice(hostDevice *api.HostDevice, alias string, ids hardware.GracePCIDeviceIDs) (verifiedGraceHostDevice, error) {
 	if hostDevice.Type != api.HostDevicePCI {
 		return verifiedGraceHostDevice{}, fmt.Errorf("GraceIOVirtualization requires PCI hostdev %q, got %q", alias, hostDevice.Type)
 	}
@@ -220,16 +280,17 @@ func verifyGraceHostDevice(hostDevice *api.HostDevice, alias string) (verifiedGr
 	if err != nil {
 		return verifiedGraceHostDevice{}, fmt.Errorf("failed to read PCI identity for Grace hostdev %q at %s: %w", alias, sourceAddress, err)
 	}
-	if !hardware.IsNVIDIAGraceGPU(vendorID, deviceID) {
+	if !ids.Contains(vendorID, deviceID) {
 		return verifiedGraceHostDevice{}, fmt.Errorf("GraceIOVirtualization expected hostdev %q at %s to be a supported NVIDIA Grace GPU, got vendor %s device %s", alias, sourceAddress, hardware.NormalizePCIID(vendorID), hardware.NormalizePCIID(deviceID))
 	}
 
 	return verifiedGraceHostDevice{
-		Alias:         alias,
-		SourceAddress: sourceAddress,
-		HostDevice:    hostDevice,
-		VendorID:      hardware.NormalizePCIID(vendorID),
-		DeviceID:      hardware.NormalizePCIID(deviceID),
+		additionalPCIIdentity: !hardware.IsNVIDIAGraceGPU(vendorID, deviceID),
+		Alias:                 alias,
+		SourceAddress:         sourceAddress,
+		HostDevice:            hostDevice,
+		VendorID:              hardware.NormalizePCIID(vendorID),
+		DeviceID:              hardware.NormalizePCIID(deviceID),
 	}, nil
 }
 
@@ -329,6 +390,9 @@ func prepareGraceHostDevices(domainSpec *api.DomainSpec, verifiedDevices []verif
 
 func gracePCIHole64SizeBytes(verifiedDevice verifiedGraceHostDevice, barBytes uint64) uint64 {
 	floorBytes := gracePCIHole64DeviceFloorBytes(verifiedDevice.VendorID, verifiedDevice.DeviceID)
+	if verifiedDevice.additionalPCIIdentity {
+		floorBytes = gracePCIHole64FloorBytes
+	}
 	if barBytes < floorBytes {
 		return floorBytes
 	}
@@ -975,4 +1039,21 @@ func readSysfsValue(path string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(data)), nil
+}
+
+func verifyGraceAdmissionIdentities(vmi *v1.VirtualMachineInstance, domain *api.DomainSpec, c *convertertypes.ConverterContext) error {
+	expected, err := hardware.GraceAdditionalDeviceRequests(vmi)
+	if err != nil || len(expected) == 0 {
+		return err
+	}
+	devices, err := verifyGraceHostDevices(domain, c.GraceHostDeviceAliases, c.GraceAdditionalPCIDeviceIDs...)
+	if err != nil {
+		return err
+	}
+	for _, device := range devices {
+		if id, exists := expected[device.Alias]; exists && id != device.VendorID+":"+device.DeviceID {
+			return fmt.Errorf("Grace device %q expected PCI identity %s, got %s:%s", device.Alias, id, device.VendorID, device.DeviceID)
+		}
+	}
+	return nil
 }
